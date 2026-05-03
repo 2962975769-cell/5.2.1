@@ -80,19 +80,21 @@ public class AudioProcessingService {
     }
 
     public enum NoiseLevel {
-        QUIET("安静", "≤40dB", "#00FF00"),
-        MODERATE("适中", "41-55dB", "#FFFF00"),
-        LOUD("嘈杂", "56-70dB", "#FFA500"),
-        VERY_LOUD("非常嘈杂", "≥71dB", "#FF0000");
+        QUIET("安静", "≤40dB", "#00FF00", 0.2),
+        MODERATE("适中", "41-55dB", "#FFFF00", 0.4),
+        LOUD("嘈杂", "56-70dB", "#FFA500", 0.7),
+        VERY_LOUD("非常嘈杂", "≥71dB", "#FF0000", 1.0);
 
         private final String description;
         private final String range;
         private final String color;
+        private final double intensity;
 
-        NoiseLevel(String description, String range, String color) {
+        NoiseLevel(String description, String range, String color, double intensity) {
             this.description = description;
             this.range = range;
             this.color = color;
+            this.intensity = intensity;
         }
 
         public String getDescription() {
@@ -105,6 +107,10 @@ public class AudioProcessingService {
 
         public String getColor() {
             return color;
+        }
+
+        public double getIntensity() {
+            return intensity;
         }
     }
 }

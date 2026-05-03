@@ -4,11 +4,11 @@ import com.noisemap.entity.NoiseReading;
 import com.noisemap.repository.NoiseReadingRepository;
 import com.noisemap.service.AudioProcessingService.NoiseLevel;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
 import java.util.*;
-import java.util.stream.Collectors;
 
 @Service
 public class MapService {
@@ -16,9 +16,19 @@ public class MapService {
     @Autowired
     private NoiseReadingRepository noiseReadingRepository;
 
-    private static final int DEFAULT_GRID_SIZE = 100; 
-    private static final double IDW_POWER = 2.0; 
-    private static final int MAX_SEARCH_POINTS = 50; 
+    @Value("${map.interpolation.radius-meters:5000}")
+    private double interpolationRadiusMeters;
+
+    @Value("${map.interpolation.idw-power:2.0}")
+    private double idwPower;
+
+    @Value("${map.interpolation.max-search-points:50}")
+    private int maxSearchPoints;
+
+    @Value("${map.default-grid-size:100}")
+    private int defaultGridSize;
+
+    private static final double GRID_CELL_SIZE_METERS = 500.0;
 
     public List<HeatmapPoint> generateHeatmapData(double minLat, double maxLat, 
                                                     double minLng, double maxLng, 
@@ -34,15 +44,17 @@ public class MapService {
             return new ArrayList<>();
         }
         
-        return generateGridHeatmap(readings, minLat, maxLat, minLng, maxLng, gridSize);
+        SpatialIndex spatialIndex = new SpatialIndex(readings, minLat, maxLat, minLng, maxLng);
+        
+        return generateGridHeatmap(spatialIndex, minLat, maxLat, minLng, maxLng, gridSize);
     }
 
     public List<HeatmapPoint> generateHeatmapData(double minLat, double maxLat, 
                                                     double minLng, double maxLng, int hours) {
-        return generateHeatmapData(minLat, maxLat, minLng, maxLng, hours, DEFAULT_GRID_SIZE);
+        return generateHeatmapData(minLat, maxLat, minLng, maxLng, hours, defaultGridSize);
     }
 
-    private List<HeatmapPoint> generateGridHeatmap(List<NoiseReading> readings, 
+    private List<HeatmapPoint> generateGridHeatmap(SpatialIndex spatialIndex, 
                                                      double minLat, double maxLat, 
                                                      double minLng, double maxLng, 
                                                      int gridSize) {
@@ -50,41 +62,32 @@ public class MapService {
         double latStep = (maxLat - minLat) / gridSize;
         double lngStep = (maxLng - minLng) / gridSize;
         
-        Map<String, List<NoiseReading>> gridCells = new HashMap<>();
-        
-        for (NoiseReading reading : readings) {
-            int latIndex = (int) Math.floor((reading.getLatitude() - minLat) / latStep);
-            int lngIndex = (int) Math.floor((reading.getLongitude() - minLng) / lngStep);
-            
-            if (latIndex >= 0 && latIndex < gridSize && lngIndex >= 0 && lngIndex < gridSize) {
-                String key = latIndex + "," + lngIndex;
-                gridCells.computeIfAbsent(key, k -> new ArrayList<>()).add(reading);
-            }
-        }
-        
         List<HeatmapPoint> heatmapPoints = new ArrayList<>();
         
         for (int i = 0; i < gridSize; i++) {
             for (int j = 0; j < gridSize; j++) {
-                String key = i + "," + j;
-                List<NoiseReading> cellReadings = gridCells.get(key);
-                
                 double cellLat = minLat + (i + 0.5) * latStep;
                 double cellLng = minLng + (j + 0.5) * lngStep;
+                
+                List<NoiseReading> cellReadings = spatialIndex.getReadingsInCell(i, j, gridSize, minLat, minLng, latStep, lngStep);
                 
                 double avgDecibel;
                 
                 if (cellReadings != null && !cellReadings.isEmpty()) {
                     avgDecibel = calculateAverageDecibel(cellReadings);
                 } else {
-                    avgDecibel = interpolateDecibel(cellLat, cellLng, readings);
+                    List<DistanceReading> nearbyReadings = spatialIndex.findNearbyReadings(
+                        cellLat, cellLng, interpolationRadiusMeters, maxSearchPoints
+                    );
+                    avgDecibel = inverseDistanceWeighting(nearbyReadings);
                 }
                 
                 if (avgDecibel > 0) {
+                    NoiseLevel noiseLevel = getNoiseLevel(avgDecibel);
                     HeatmapPoint point = new HeatmapPoint(
                         cellLat, cellLng, avgDecibel, 
-                        getHeatmapIntensity(avgDecibel),
-                        getHeatmapColor(avgDecibel)
+                        noiseLevel.getIntensity(),
+                        noiseLevel.getColor()
                     );
                     heatmapPoints.add(point);
                 }
@@ -92,6 +95,18 @@ public class MapService {
         }
         
         return heatmapPoints;
+    }
+
+    private NoiseLevel getNoiseLevel(double decibels) {
+        if (decibels <= 40) {
+            return NoiseLevel.QUIET;
+        } else if (decibels <= 55) {
+            return NoiseLevel.MODERATE;
+        } else if (decibels <= 70) {
+            return NoiseLevel.LOUD;
+        } else {
+            return NoiseLevel.VERY_LOUD;
+        }
     }
 
     private double calculateAverageDecibel(List<NoiseReading> readings) {
@@ -106,34 +121,6 @@ public class MapService {
         
         double averagePower = sumPower / readings.size();
         return 10 * Math.log10(averagePower);
-    }
-
-    private double interpolateDecibel(double lat, double lng, List<NoiseReading> readings) {
-        if (readings == null || readings.isEmpty()) {
-            return 0.0;
-        }
-        
-        List<DistanceReading> distanceReadings = new ArrayList<>();
-        
-        for (NoiseReading reading : readings) {
-            double distance = calculateDistance(lat, lng, reading.getLatitude(), reading.getLongitude());
-            
-            if (distance < 5000) { 
-                distanceReadings.add(new DistanceReading(distance, reading.getDecibelValue()));
-            }
-        }
-        
-        if (distanceReadings.isEmpty()) {
-            return 0.0;
-        }
-        
-        Collections.sort(distanceReadings);
-        
-        List<DistanceReading> nearestReadings = distanceReadings.stream()
-            .limit(MAX_SEARCH_POINTS)
-            .collect(Collectors.toList());
-        
-        return inverseDistanceWeighting(nearestReadings);
     }
 
     private double inverseDistanceWeighting(List<DistanceReading> readings) {
@@ -151,7 +138,7 @@ public class MapService {
                 return reading.getDecibelValue();
             }
             
-            double weight = 1.0 / Math.pow(distance, IDW_POWER);
+            double weight = 1.0 / Math.pow(distance, idwPower);
             numerator += reading.getDecibelValue() * weight;
             denominator += weight;
         }
@@ -177,30 +164,6 @@ public class MapService {
         return earthRadius * c;
     }
 
-    private double getHeatmapIntensity(double decibel) {
-        if (decibel <= 40) {
-            return 0.2;
-        } else if (decibel <= 55) {
-            return 0.4;
-        } else if (decibel <= 70) {
-            return 0.7;
-        } else {
-            return 1.0;
-        }
-    }
-
-    private String getHeatmapColor(double decibel) {
-        if (decibel <= 40) {
-            return NoiseLevel.QUIET.getColor();
-        } else if (decibel <= 55) {
-            return NoiseLevel.MODERATE.getColor();
-        } else if (decibel <= 70) {
-            return NoiseLevel.LOUD.getColor();
-        } else {
-            return NoiseLevel.VERY_LOUD.getColor();
-        }
-    }
-
     public Map<String, Object> getLocationNoiseDetails(double lat, double lng, int radiusMeters) {
         LocalDateTime since = LocalDateTime.now().minusHours(24);
         
@@ -216,6 +179,7 @@ public class MapService {
         }
         
         double avgDecibel = calculateAverageDecibel(readings);
+        NoiseLevel noiseLevel = getNoiseLevel(avgDecibel);
         
         Map<Integer, List<Double>> hourlyData = new TreeMap<>();
         for (NoiseReading reading : readings) {
@@ -235,7 +199,10 @@ public class MapService {
         
         result.put("hasData", true);
         result.put("averageDecibel", Math.round(avgDecibel * 10.0) / 10.0);
-        result.put("noiseLevel", getNoiseLevelDescription(avgDecibel));
+        result.put("noiseLevel", noiseLevel.getDescription());
+        result.put("noiseLevelRange", noiseLevel.getRange());
+        result.put("color", noiseLevel.getColor());
+        result.put("intensity", noiseLevel.getIntensity());
         result.put("readingCount", readings.size());
         result.put("hourlyCurve", hourlyCurve);
         result.put("minDecibel", readings.stream().mapToDouble(NoiseReading::getDecibelValue).min().orElse(0.0));
@@ -258,16 +225,9 @@ public class MapService {
         return 10 * Math.log10(averagePower);
     }
 
-    private String getNoiseLevelDescription(double decibel) {
-        if (decibel <= 40) {
-            return NoiseLevel.QUIET.getDescription();
-        } else if (decibel <= 55) {
-            return NoiseLevel.MODERATE.getDescription();
-        } else if (decibel <= 70) {
-            return NoiseLevel.LOUD.getDescription();
-        } else {
-            return NoiseLevel.VERY_LOUD.getDescription();
-        }
+    public List<HeatmapPoint> getSimplifiedHeatmap(double minLat, double maxLat, 
+                                                      double minLng, double maxLng, int hours) {
+        return generateHeatmapData(minLat, maxLat, minLng, maxLng, hours, 20);
     }
 
     public static class HeatmapPoint {
@@ -308,8 +268,8 @@ public class MapService {
     }
 
     private static class DistanceReading implements Comparable<DistanceReading> {
-        private double distance;
-        private double decibelValue;
+        private final double distance;
+        private final double decibelValue;
 
         public DistanceReading(double distance, double decibelValue) {
             this.distance = distance;
@@ -328,5 +288,122 @@ public class MapService {
         public int compareTo(DistanceReading other) {
             return Double.compare(this.distance, other.distance);
         }
+    }
+
+    private class SpatialIndex {
+        private final Map<String, List<NoiseReading>> gridCells;
+        private final double latPerCell;
+        private final double lngPerCell;
+        private final double baseLat;
+        private final double baseLng;
+        private final int gridSize;
+
+        public SpatialIndex(List<NoiseReading> readings, double minLat, double maxLat, 
+                            double minLng, double maxLng) {
+            this.baseLat = minLat;
+            this.baseLng = minLng;
+            
+            double latRange = maxLat - minLat;
+            double lngRange = maxLng - minLng;
+            
+            double latPerMeter = 1.0 / 111000.0;
+            this.latPerCell = GRID_CELL_SIZE_METERS * latPerMeter;
+            
+            double avgLat = (minLat + maxLat) / 2;
+            double lngPerMeter = 1.0 / (111000.0 * Math.cos(Math.toRadians(avgLat)));
+            this.lngPerCell = GRID_CELL_SIZE_METERS * lngPerMeter;
+            
+            this.gridSize = Math.max(
+                (int) Math.ceil(latRange / latPerCell),
+                (int) Math.ceil(lngRange / lngPerCell)
+            );
+            
+            this.gridCells = new HashMap<>();
+            buildIndex(readings);
+        }
+
+        private void buildIndex(List<NoiseReading> readings) {
+            for (NoiseReading reading : readings) {
+                int cellX = (int) Math.floor((reading.getLatitude() - baseLat) / latPerCell);
+                int cellY = (int) Math.floor((reading.getLongitude() - baseLng) / lngPerCell);
+                
+                String key = cellX + "," + cellY;
+                gridCells.computeIfAbsent(key, k -> new ArrayList<>()).add(reading);
+            }
+        }
+
+        public List<NoiseReading> getReadingsInCell(int i, int j, int targetGridSize, 
+                                                       double minLat, double minLng, 
+                                                       double latStep, double lngStep) {
+            double cellCenterLat = minLat + (i + 0.5) * latStep;
+            double cellCenterLng = minLng + (j + 0.5) * lngStep;
+            
+            int cellX = (int) Math.floor((cellCenterLat - baseLat) / latPerCell);
+            int cellY = (int) Math.floor((cellCenterLng - baseLng) / lngPerCell);
+            
+            List<NoiseReading> result = new ArrayList<>();
+            
+            for (int dx = -1; dx <= 1; dx++) {
+                for (int dy = -1; dy <= 1; dy++) {
+                    String key = (cellX + dx) + "," + (cellY + dy);
+                    List<NoiseReading> cellReadings = gridCells.get(key);
+                    if (cellReadings != null) {
+                        result.addAll(cellReadings);
+                    }
+                }
+            }
+            
+            return result;
+        }
+
+        public List<DistanceReading> findNearbyReadings(double lat, double lng, 
+                                                          double radiusMeters, int maxResults) {
+            List<DistanceReading> result = new ArrayList<>();
+            
+            int centerCellX = (int) Math.floor((lat - baseLat) / latPerCell);
+            int centerCellY = (int) Math.floor((lng - baseLng) / lngPerCell);
+            
+            int cellsToSearch = (int) Math.ceil(radiusMeters / GRID_CELL_SIZE_METERS) + 1;
+            
+            for (int dx = -cellsToSearch; dx <= cellsToSearch; dx++) {
+                for (int dy = -cellsToSearch; dy <= cellsToSearch; dy++) {
+                    String key = (centerCellX + dx) + "," + (centerCellY + dy);
+                    List<NoiseReading> cellReadings = gridCells.get(key);
+                    
+                    if (cellReadings != null) {
+                        for (NoiseReading reading : cellReadings) {
+                            double distance = calculateDistance(lat, lng, reading.getLatitude(), reading.getLongitude());
+                            if (distance <= radiusMeters) {
+                                result.add(new DistanceReading(distance, reading.getDecibelValue()));
+                            }
+                        }
+                    }
+                }
+            }
+            
+            Collections.sort(result);
+            
+            if (result.size() > maxResults) {
+                return result.subList(0, maxResults);
+            }
+            
+            return result;
+        }
+    }
+
+    public double getInterpolationRadiusMeters() {
+        return interpolationRadiusMeters;
+    }
+
+    public double getIdwPower() {
+        return idwPower;
+    }
+
+    public int getMaxSearchPoints() {
+        return maxSearchPoints;
+    }
+
+    public int getDefaultGridSize() {
+        return defaultGridSize;
     }
 }
